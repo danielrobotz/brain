@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -67,6 +68,15 @@ MAX_AGE_HOURS = 24
 #: conversations on 2026-11-29. Over this, that author's mentions wait (and
 #: age out) instead of being answered.
 PER_AUTHOR_PER_DAY = 3
+#: Replies to one account in this many days, none of them answered or liked,
+#: before a reply in someone else's thread is skipped (`cold-account`).
+#: `X_REPLY_COLD_MIN` and `X_REPLY_COLD_DAYS` in secrets/teeny.env.
+COLD_REPLIES = 2
+COLD_DAYS = 14
+#: Replies in other people's threads to one account per UTC day. The next is
+#: skipped (`daily-per-account`). `X_REPLY_THEIR_THREAD_PER_DAY`. A direct
+#: mention and a reply under an own post are not counted and not skipped.
+THEIR_THREAD_REPLIES_PER_DAY = 1
 #: A conversation id or a mention id: X's ids are digits.
 _ID = re.compile(r"^\d{1,25}$")
 
@@ -216,11 +226,201 @@ def replied_by_author(conn: Any) -> dict[str, int]:
     return {r["who"]: int(r["n"]) for r in rows}
 
 
-def waiting(limit: int = PER_RUN) -> list[Json]:
-    """The mentions to answer this run: offered, unanswered, replyable, under
-    a day old, from an author not yet answered PER_AUTHOR_PER_DAY times today,
-    the ones most worth an answer first (reply_pass.worth), one per
-    conversation. None once today's replies are at the hand's cap."""
+def _setting_int(name: str, default: int, low: int, high: int) -> int:
+    from teeny_hands.x.client import number_setting
+
+    return int(number_setting(name, default, low, high))
+
+
+def cold_min() -> int:
+    """`X_REPLY_COLD_MIN`: replies with nothing back before an account is cold."""
+    return _setting_int("X_REPLY_COLD_MIN", COLD_REPLIES, 1, 100)
+
+
+def cold_days() -> int:
+    """`X_REPLY_COLD_DAYS`: how far back those replies are counted."""
+    return _setting_int("X_REPLY_COLD_DAYS", COLD_DAYS, 1, 90)
+
+
+def their_per_day() -> int:
+    """`X_REPLY_THEIR_THREAD_PER_DAY`: their-thread replies to one account a UTC day."""
+    return _setting_int("X_REPLY_THEIR_THREAD_PER_DAY", THEIR_THREAD_REPLIES_PER_DAY, 1, 50)
+
+
+def in_their_thread(conn: Any, mention_id: str, conversation_id: str | None) -> bool:
+    """A reply in someone else's thread. A direct mention (this post is the
+    conversation, or the conversation is unknown) and a reply under one of
+    Teeny's own posts, quotes or threads are not. Unknown is not, so a
+    mention is never skipped on a guess."""
+    if not conversation_id or str(conversation_id) == str(mention_id):
+        return False
+    try:
+        own = conn.execute(
+            "SELECT 1 FROM x_posts WHERE id = ? AND kind IN ('post', 'quote', 'thread')",
+            (str(conversation_id),),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return own is None
+
+
+def _replies_to(conn: Any, handle: str, since: float) -> list[Any]:
+    """Replies Teeny sent this account since `since`, from the post ledger
+    joined to the mention each one answered."""
+    return conn.execute(
+        "SELECT p.id AS reply_id, p.created_at AS at, p.in_reply_to AS mention_id,"
+        " m.conversation_id AS conv, m.author_id AS author_id"
+        " FROM x_posts p JOIN x_mentions m ON m.id = p.in_reply_to"
+        " WHERE p.kind = 'reply' AND m.author_username IS NOT NULL"
+        " AND lower(m.author_username) = lower(?) AND p.created_at >= ?",
+        (handle, since),
+    ).fetchall()
+
+
+def _answered(conn: Any, reply: Any) -> bool:
+    """Whether the account wrote again in that conversation after the reply.
+
+    The same signal the evolve report counts as answered (`evolve_reach`):
+    a later `x_mentions` row from the same author in the same conversation.
+    A reply in the thread that was never ingested as a mention is not visible
+    here, and is not invented."""
+    conv, author, mid, at = reply["conv"], reply["author_id"], reply["mention_id"], reply["at"]
+    if not conv or not author or at is None:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM x_mentions WHERE conversation_id = ? AND author_id = ? AND id != ? AND seen_at > ? LIMIT 1",
+        (str(conv), author, str(mid), float(at)),
+    ).fetchone() is not None
+
+
+def _liked(conn: Any, reply_id: str) -> bool:
+    """Whether a metrics checkpoint counted a like on the reply.
+
+    `x_post_metrics.likes` is every liker, not that account, and a reply
+    under an hour old has no row yet. No row is not a like. There is no
+    ledger of who liked a post."""
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM x_post_metrics WHERE post_id = ? AND likes > 0 LIMIT 1", (str(reply_id),)
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
+def _cold(conn: Any, handle: str) -> bool:
+    """At least `cold_min()` replies in `cold_days()` days, and none of them
+    answered or liked."""
+    rows = _replies_to(conn, handle, hand.now() - cold_days() * 86400)
+    if len(rows) < cold_min():
+        return False
+    return not any(_answered(conn, row) or _liked(conn, str(row["reply_id"])) for row in rows)
+
+
+def _their_today(conn: Any, handle: str) -> int:
+    """Their-thread replies already sent to this account today (UTC)."""
+    now = hand.now()
+    day = now - (now % 86400.0)
+    return sum(
+        1 for row in _replies_to(conn, handle, day)
+        if in_their_thread(conn, str(row["mention_id"]), None if row["conv"] is None else str(row["conv"]))
+    )
+
+
+def consider(conn: Any, mention_id: str, author: str | None, conversation_id: str | None) -> str | None:
+    """Why a reply to this mention in someone else's thread is skipped, or
+    None when it should be drafted. `cold-account` wins over `daily-per-account`."""
+    handle = str(author or "").strip().lstrip("@")
+    if not handle or not in_their_thread(conn, mention_id, conversation_id):
+        return None
+    if _cold(conn, handle):
+        return "cold-account"
+    if _their_today(conn, handle) >= their_per_day():
+        return "daily-per-account"
+    return None
+
+
+def _batch_reason(conn: Any, mention_id: str, author: str | None, conversation_id: str | None,
+                  reserved: dict[str, int]) -> str | None:
+    """`consider`, and the their-thread replies already chosen in this
+    selection. Those are not in the ledger yet: a run drafts up to three
+    before any of them is sent, and a tick drafts its whole batch in one
+    turn. Choosing one spends the day's slot for the rest of the selection.
+    A ledger that errors is drafted (None)."""
+    reason = consider(conn, mention_id, author, conversation_id)
+    handle = str(author or "").strip().lstrip("@").lower()
+    if reason is not None or not handle or not in_their_thread(conn, mention_id, conversation_id):
+        return reason
+    if reserved.get(handle, 0) + _their_today(conn, handle) >= their_per_day():
+        return "daily-per-account"
+    reserved[handle] = reserved.get(handle, 0) + 1
+    return None
+
+
+def record_skip(conn: Any, mention_id: str, reason: str) -> bool:
+    """Writes the reason onto the mention, once. Cold leaves the queue
+    (`skipped`); a daily skip stays `offered` so tomorrow can still answer
+    it. True when this call is the one that logged it."""
+    row = conn.execute("SELECT status, note FROM x_mentions WHERE id = ?", (mention_id,)).fetchone()
+    if row is None:
+        return False
+    if reason == "cold-account":
+        if row["status"] == "skipped" and row["note"] == reason:
+            return False
+        conn.execute(
+            "UPDATE x_mentions SET status = 'skipped', note = ?, updated_at = ? WHERE id = ?",
+            (reason, hand.now(), mention_id),
+        )
+        try:
+            stimuli.close("x", mention_id)
+        except Exception:  # noqa: BLE001 - the mention row is the ledger; the inbox is a courtesy
+            pass
+        return True
+    if row["note"] == reason:
+        return False
+    cur = conn.execute(
+        "UPDATE x_mentions SET note = ?, updated_at = ? WHERE id = ? AND status = 'offered'",
+        (reason, hand.now(), mention_id),
+    )
+    return cur.rowcount == 1
+
+
+def skips_for(items: list[Mapping[str, Any]]) -> list[Json]:
+    """X mentions in a tick batch that `consider` skips, each logged.
+    `{stimulus_id, id, who, reason}`. Anything the ledger cannot judge is
+    left out, so the beat still drafts it."""
+    mentions = [s for s in items if (s.get("surface"), s.get("kind")) == ("x", "mention")]
+    if not mentions:
+        return []
+    from teeny_hands.x import mentions as xm
+
+    conn = xm._db()
+    out: list[Json] = []
+    reserved: dict[str, int] = {}
+    for s in mentions:
+        payload = s.get("payload") or {}
+        ref = str(s.get("ref") or "")
+        conv = payload.get("conversation_id")
+        if not conv:
+            try:
+                row = conn.execute("SELECT conversation_id FROM x_mentions WHERE id = ?", (ref,)).fetchone()
+            except sqlite3.Error:
+                row = None
+            conv = row["conversation_id"] if row else None
+        try:
+            reason = _batch_reason(conn, ref, s.get("who"), None if conv is None else str(conv), reserved)
+        except sqlite3.Error:
+            continue
+        if not reason:
+            continue
+        record_skip(conn, ref, reason)
+        out.append({"stimulus_id": s.get("id"), "id": ref, "who": s.get("who"), "reason": reason})
+    return out
+
+
+def choose(limit: int = PER_RUN) -> tuple[list[Json], list[Json]]:
+    """`(to answer, newly skipped)`. The skip is decided and logged before
+    any drafting turn. See `waiting`."""
     import reply_pass
     from teeny_hands.x import mentions, posting_rules
 
@@ -234,7 +434,7 @@ def waiting(limit: int = PER_RUN) -> list[Json]:
     try:
         posting_rules.ensure_schema(conn)
         if posting_rules.replies_today(conn) >= posting_rules.reply_cap():
-            return []
+            return [], []
         by_author = replied_by_author(conn)
     except Exception:  # noqa: BLE001 - the hand refuses at the cap anyway
         by_author = {}
@@ -244,12 +444,22 @@ def waiting(limit: int = PER_RUN) -> list[Json]:
     convs = {r["id"]: r["conversation_id"] for r in conn.execute(
         f"SELECT id, conversation_id FROM x_mentions WHERE id IN ({','.join('?' * len(ids))})", ids)} if ids else {}
     out: list[Json] = []
+    skipped: list[Json] = []
     seen: set[str] = set()
     taken: dict[str, int] = {}
+    reserved: dict[str, int] = {}
     for m in reply_pass.candidates(offered, shown=len(offered)):
         conv = str(convs.get(m["id"]) or m["id"])
         who = str(m.get("author_username") or "").lower()
         if conv in seen or (who and by_author.get(who, 0) + taken.get(who, 0) >= PER_AUTHOR_PER_DAY):
+            continue
+        try:
+            reason = _batch_reason(conn, str(m["id"]), m.get("author_username"), conv, reserved)
+        except sqlite3.Error:
+            reason = None
+        if reason:
+            if record_skip(conn, str(m["id"]), reason):
+                skipped.append({"id": str(m["id"]), "who": m.get("author_username"), "reason": reason})
             continue
         seen.add(conv)
         if who:
@@ -257,7 +467,18 @@ def waiting(limit: int = PER_RUN) -> list[Json]:
         out.append({**m, "conversation_id": conv})
         if len(out) >= limit:
             break
-    return out
+    return out, skipped
+
+
+def waiting(limit: int = PER_RUN) -> list[Json]:
+    """The mentions to answer this run: offered, unanswered, replyable, under
+    a day old, from an author not yet answered PER_AUTHOR_PER_DAY times today,
+    the ones most worth an answer first (reply_pass.worth), one per
+    conversation. A reply in someone else's thread to a cold account, or to
+    an account already answered there today, is logged and left out, before
+    any drafting turn. None once today's replies are at the hand's cap."""
+    chosen, _skipped = choose(limit)
+    return chosen
 
 
 def _held_path() -> Path:
@@ -358,12 +579,13 @@ def run() -> Json:
     if not enabled():
         return {"ok": True, "skipped": "X_REPLIES is off"}
     results = []
-    for mention in waiting():
+    chosen, skipped = choose()
+    for mention in chosen:
         got = answer(mention)
         results.append(got)
         if got["outcome"] in ("paced", "error", "held", "capped"):
             break
-    record = {"at": hand.now(), "answered": results}
+    record = {"at": hand.now(), "answered": results, "skipped_replies": skipped}
     path = hand.state_dir() / "x-replies" / "runs.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as fh:

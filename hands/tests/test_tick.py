@@ -3448,5 +3448,66 @@ class TickTest(unittest.TestCase):
         self.assertNotIn("old\n", log.read_text())
 
 
+class ReplySkip(TickTest):
+    """The beat does not draft a reply the cold or daily rule already skipped."""
+
+    def ledger(self):
+        from teeny_hands.x import mentions, posting_rules
+
+        conn = mentions._db()
+        posting_rules.ensure_schema(conn)
+        return conn
+
+    def reply_row(self, conn, mention, who, conv, reply, at):
+        conn.execute(
+            "INSERT INTO x_mentions (id, author_id, author_username, conversation_id, created_at, text, post, status,"
+            " seen_at, updated_at) VALUES (?, ?, ?, ?, NULL, ?, '{}', 'replied', ?, ?)",
+            (str(mention), who, who, str(conv), "@teenydroid earlier", at, at))
+        conn.execute("INSERT INTO x_posts (id, kind, text, in_reply_to, created_at) VALUES (?, 'reply', ?, ?, ?)",
+                     (str(reply), "back", str(mention), at + 5))
+
+    def offer(self, conn, mention, who, conv, text):
+        conn.execute(
+            "INSERT INTO x_mentions (id, author_id, author_username, conversation_id, created_at, text, post, status,"
+            " seen_at, updated_at) VALUES (?, ?, ?, ?, NULL, ?, '{}', 'offered', ?, ?)",
+            (str(mention), who, who, str(conv), text, T0 - 30, T0 - 30))
+        stimuli.add("x", "mention", str(mention), text, who=who, payload={"conversation_id": str(conv)})
+
+    def test_a_cold_their_thread_mention_is_not_drafted_and_an_own_thread_one_is(self):
+        conn = self.ledger()
+        self.reply_row(conn, 11, "quiet", 10, 901, T0 - 10 * 86400)
+        self.reply_row(conn, 21, "quiet", 20, 902, T0 - 3 * 86400)
+        conn.execute("INSERT INTO x_posts (id, kind, text, created_at) VALUES ('400', 'post', 'mine', ?)", (T0 - 86400,))
+        self.offer(conn, 31, "quiet", 30, "their thread please")
+        self.offer(conn, 61, "quiet", 400, "under my own post please")
+        self.answer({"thought": "answering mine", "intents": []})
+        got = self.tick()
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(len(self.chats()), 1, "the own-thread mention is still drafted")
+        message = self.chats()[0]["message"]
+        self.assertIn("under my own post please", message)
+        self.assertNotIn('Now @quiet says: "their thread please"', message)
+        self.assertNotIn("ref: 31", message, "the cold mention is not a reply the beat asks for")
+        self.assertIn('"their thread please"', message, "it is history, already let go, not a draft")
+        self.assertEqual(got.get("reply_skips"), [{"id": "31", "who": "quiet", "reason": "cold-account"}])
+        row = conn.execute("SELECT status, note FROM x_mentions WHERE id = '31'").fetchone()
+        self.assertEqual((row["status"], row["note"]), ("skipped", "cold-account"))
+        row = conn.execute("SELECT status, note FROM x_mentions WHERE id = '61'").fetchone()
+        self.assertEqual(row["status"], "offered")
+
+    def test_a_second_their_thread_reply_today_is_not_drafted(self):
+        conn = self.ledger()
+        self.reply_row(conn, 211, "daily", 210, 921, T0 - 3600)
+        self.offer(conn, 221, "daily", 220, "second thread today")
+        self.answer({"thought": "should not run", "intents": []})
+        got = self.tick()
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(self.chats(), [], "no model turn for a skipped reply")
+        self.assertEqual(got.get("reply_skips"), [{"id": "221", "who": "daily", "reason": "daily-per-account"}])
+        row = conn.execute("SELECT status, note FROM x_mentions WHERE id = '221'").fetchone()
+        self.assertEqual((row["status"], row["note"]), ("offered", "daily-per-account"))
+        self.assertEqual(stimuli.counts()["pending"], 1, "it stays waiting for tomorrow")
+
+
 if __name__ == "__main__":
     unittest.main()

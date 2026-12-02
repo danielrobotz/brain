@@ -53,10 +53,10 @@ class Scratch(unittest.TestCase):
         hand._ENV_CACHE = None
         self.tmp.cleanup()
 
-    def mention(self, i, text, who="callmetricky", conv="100", status="offered", at=NOW - 60):
+    def mention(self, i, text, who="callmetricky", conv="100", status="offered", at=NOW - 60, author_id="u"):
         self.conn.execute(
             "INSERT INTO x_mentions (id, author_id, author_username, conversation_id, created_at, text, post, status, seen_at, updated_at)"
-            " VALUES (?, 'u', ?, ?, NULL, ?, '{}', ?, ?, ?)", (str(i), who, conv, text, status, at, at))
+            " VALUES (?, ?, ?, ?, NULL, ?, '{}', ?, ?, ?)", (str(i), author_id, who, conv, text, status, at, at))
         self.conn.commit()
 
     def own_reply(self, post_id, in_reply_to, text, at=NOW - 30):
@@ -280,10 +280,10 @@ class Answering(Scratch):
 
 class Waiting(Scratch):
     def test_one_mention_per_conversation_the_most_worth_answering_first(self):
-        self.mention(101, "@teenydroid gm", conv="100")
-        self.mention(102, "@teenydroid what is your plan for the cake this week?", conv="100")
-        self.mention(201, "@teenydroid gm", conv="200")
-        self.mention(301, "@teenydroid hello there, what do you run on?", conv="300")
+        self.mention(101, "@teenydroid gm", who="ada", conv="100")
+        self.mention(102, "@teenydroid what is your plan for the cake this week?", who="ada", conv="100")
+        self.mention(201, "@teenydroid gm", who="bea", conv="200")
+        self.mention(301, "@teenydroid hello there, what do you run on?", who="cy", conv="300")
         got = x_replies.waiting(limit=5)
         self.assertEqual([m["conversation_id"] for m in got].count("100"), 1)
         first = {m["conversation_id"]: m["id"] for m in got}
@@ -349,6 +349,130 @@ class Waiting(Scratch):
         self.assertEqual(out["answered"], [{"id": "101", "outcome": "replied"}])
         line = (Path(self.tmp.name) / "state" / "x-replies" / "runs.jsonl").read_text().splitlines()[-1]
         self.assertEqual(json.loads(line)["answered"][0]["id"], "101")
+
+
+class ColdAndDaily(Scratch):
+    """Replies in someone else's thread, skipped before a draft (issue #765)."""
+
+    def sent(self, mention, who, conv, reply, at):
+        """A reply of Teeny's, already out, under `conv` to `who`."""
+        self.mention(mention, "@teenydroid earlier", who=who, conv=str(conv), status="replied", at=at, author_id=who)
+        self.own_reply(reply, mention, "back", at=at + 5)
+
+    def likes(self, post_id, n):
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS x_post_metrics (id INTEGER PRIMARY KEY AUTOINCREMENT, post_id TEXT NOT NULL,"
+            " checkpoint INTEGER NOT NULL, at REAL NOT NULL, likes INTEGER, UNIQUE (post_id, checkpoint))")
+        self.conn.execute("INSERT INTO x_post_metrics (post_id, checkpoint, at, likes) VALUES (?, 1, ?, ?)",
+                          (str(post_id), NOW, n))
+        self.conn.commit()
+
+    def ids(self):
+        return {m["id"] for m in x_replies.waiting(limit=10)}
+
+    def test_two_unanswered_replies_skip_their_thread_and_spare_own_posts_and_direct_mentions(self):
+        # Inside the 14 days, in other people's threads, nothing came back.
+        self.sent(11, "quiet", 10, 901, NOW - 10 * 86400)
+        self.sent(21, "quiet", 20, 902, NOW - 3 * 86400)
+        self.mention(31, "@teenydroid in their thread", who="quiet", conv="30", author_id="quiet")
+        # One reply is not cold. Two older than 14 days are not cold either.
+        self.sent(41, "once", 40, 904, NOW - 2 * 86400)
+        self.mention(42, "@teenydroid only once", who="once", conv="43", author_id="once")
+        self.sent(51, "stale", 50, 905, NOW - 15 * 86400)
+        self.sent(52, "stale", 53, 906, NOW - 16 * 86400)
+        self.mention(54, "@teenydroid long ago", who="stale", conv="55", author_id="stale")
+        # The same cold account, under my own post and as a direct mention.
+        self.conn.execute("INSERT INTO x_posts (id, kind, text, created_at) VALUES ('400', 'post', 'mine', ?)",
+                          (NOW - 86400,))
+        self.conn.commit()
+        self.mention(61, "@teenydroid under mine", who="quiet", conv="400", author_id="quiet")
+        self.mention(71, "@teenydroid hello directly", who="quiet", conv="71", author_id="quiet")
+        got = self.ids()
+        self.assertNotIn("31", got, "two unanswered replies in 14 days: no new reply in their thread")
+        row = self.conn.execute("SELECT status, note FROM x_mentions WHERE id = '31'").fetchone()
+        self.assertEqual((row["status"], row["note"]), ("skipped", "cold-account"))
+        self.assertIn("42", got, "one reply is under the minimum")
+        self.assertIn("54", got, "replies older than 14 days do not count")
+        self.assertIn("61", got, "a reply under my own post is never skipped by this rule")
+        self.assertIn("71", got, "a direct mention is never skipped by this rule")
+        for mid in ("61", "71"):
+            self.assertEqual(self.conn.execute("SELECT status FROM x_mentions WHERE id = ?", (mid,)).fetchone()["status"],
+                             "offered")
+
+    def test_a_cold_skip_does_not_ask_the_model(self):
+        self.sent(11, "quiet", 10, 901, NOW - 5 * 86400)
+        self.sent(21, "quiet", 20, 902, NOW - 2 * 86400)
+        self.mention(31, "@teenydroid again", who="quiet", conv="30", author_id="quiet")
+        real = x_replies.answer
+
+        def boom(mention):
+            self.fail(f"the model ran for {mention['id']}")
+
+        x_replies.answer = boom
+        try:
+            out = x_replies.run()
+        finally:
+            x_replies.answer = real
+        self.assertEqual(out["answered"], [])
+        self.assertEqual(out["skipped_replies"], [{"id": "31", "who": "quiet", "reason": "cold-account"}])
+        line = json.loads((Path(self.tmp.name) / "state" / "x-replies" / "runs.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(line["skipped_replies"][0]["reason"], "cold-account")
+
+    def test_an_answer_or_a_like_is_not_cold_and_one_their_thread_reply_a_day_is_the_cap(self):
+        # They came back in the conversation after one of the replies.
+        self.sent(11, "warm", 10, 901, NOW - 8 * 86400)
+        self.sent(21, "warm", 20, 902, NOW - 4 * 86400)
+        self.mention(22, "@teenydroid I came back", who="warm", conv="20", at=NOW - 4 * 86400 + 100, author_id="warm")
+        self.mention(31, "@teenydroid new thread", who="warm", conv="30", author_id="warm")
+        # A recorded like on one reply is enough. A like of zero is not.
+        self.sent(111, "liked", 110, 911, NOW - 6 * 86400)
+        self.sent(121, "liked", 120, 912, NOW - 86400)
+        self.likes(912, 3)
+        self.mention(131, "@teenydroid hi", who="liked", conv="130", author_id="liked")
+        self.sent(141, "zero", 140, 914, NOW - 6 * 86400)
+        self.sent(151, "zero", 150, 915, NOW - 86400)
+        self.likes(915, 0)
+        self.mention(161, "@teenydroid still quiet", who="zero", conv="160", author_id="zero")
+        # Already one reply in someone else's thread today.
+        self.sent(211, "daily", 210, 921, NOW - 3600)
+        self.mention(221, "@teenydroid second thread", who="daily", conv="220", author_id="daily")
+        # Yesterday's their-thread reply does not spend today. A reply under my own post does not either.
+        self.sent(311, "yday", 310, 931, NOW - 50000)
+        self.mention(321, "@teenydroid today", who="yday", conv="320", author_id="yday")
+        self.conn.execute("INSERT INTO x_posts (id, kind, text, created_at) VALUES ('500', 'post', 'mine', ?)",
+                          (NOW - 86400,))
+        self.conn.commit()
+        self.sent(411, "own", 500, 941, NOW - 1800)
+        self.mention(421, "@teenydroid their thread", who="own", conv="420", author_id="own")
+        got = self.ids()
+        self.assertIn("31", got, "they answered in the thread, so not cold")
+        self.assertIn("131", got, "a like was counted on a reply, so not cold")
+        self.assertNotIn("161", got, "a metrics row with no likes is not a like back")
+        self.assertNotIn("221", got, "one their-thread reply today is the cap")
+        row = self.conn.execute("SELECT status, note FROM x_mentions WHERE id = '221'").fetchone()
+        self.assertEqual((row["status"], row["note"]), ("offered", "daily-per-account"))
+        self.assertIn("321", got, "yesterday's reply does not spend today")
+        self.assertIn("421", got, "a reply under my own post does not spend the their-thread cap")
+
+    def test_the_cold_minimum_and_the_daily_cap_come_from_config(self):
+        (Path(self.tmp.name) / "secrets" / "teeny.env").write_text(
+            "MIND=1\nX_REPLY_COLD_MIN=3\nX_REPLY_THEIR_THREAD_PER_DAY=2\n")
+        hand._ENV_CACHE = None
+        self.sent(11, "quiet", 10, 901, NOW - 9 * 86400)
+        self.sent(21, "quiet", 20, 902, NOW - 2 * 86400)
+        self.mention(31, "@teenydroid again", who="quiet", conv="30", author_id="quiet")
+        self.sent(211, "daily", 210, 921, NOW - 3600)
+        self.mention(221, "@teenydroid second thread", who="daily", conv="220", author_id="daily")
+        got = self.ids()
+        self.assertIn("31", got, "the configured minimum is 3, so two replies do not skip")
+        self.assertIn("221", got, "the configured their-thread cap is 2, so the second is still drafted")
+        # The default cap is one: a third their-thread reply the same day is skipped.
+        self.sent(231, "daily", 230, 923, NOW - 1800)
+        self.mention(241, "@teenydroid third thread", who="daily", conv="240", author_id="daily")
+        got = self.ids()
+        self.assertNotIn("241", got)
+        row = self.conn.execute("SELECT status, note FROM x_mentions WHERE id = '241'").fetchone()
+        self.assertEqual((row["status"], row["note"]), ("offered", "daily-per-account"))
 
 
 if __name__ == "__main__":

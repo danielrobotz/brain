@@ -103,6 +103,15 @@
    verbatim through the comment or post path, at most one a beat and at any
    hour (dispatch()). The record says `dispatched`.
 
+13. A reply in someone else's thread is not drafted when that account is
+    cold, or already got one there today. Cold is `X_REPLY_COLD_MIN` replies
+    (2) in `X_REPLY_COLD_DAYS` days (14) of which none was answered or liked.
+    The day's cap is `X_REPLY_THEIR_THREAD_PER_DAY` (1), UTC. The mention is
+    logged `cold-account` or `daily-per-account` before the model is asked.
+    A direct mention, and a reply under one of Teeny's own posts, are never
+    skipped by these rules. While `X_REPLIES` is on, `bin/x-replies` is the
+    drafter and applies the same rules (`bin/lib/x_replies.py`).
+
 Every beat is one line in state/tick/runs.jsonl, with a `kind`: `beat` and
 `quiet` (it thought: the batch, the thought, the intents and what came of
 them), `failed`, and the no-ops `asleep`, `busy` and `idle` (`resting` when
@@ -2638,6 +2647,40 @@ def _failed_beat(tick: str, text: str) -> None:
         print(f"[tick] failed beat not reported: {exc}", file=sys.stderr)
 
 
+def _drop_skipped_replies(items: list[Mapping[str, Any]]) -> tuple[list[Mapping[str, Any]], list[Json]]:
+    """X mentions the cold and daily rules skip, out of the batch before the
+    model is asked (`x_replies.consider`). Cold is settled. A daily skip goes
+    back to pending, so tomorrow can still answer it. A ledger that cannot
+    be read leaves the batch as it was."""
+    try:
+        import x_replies
+
+        skips = x_replies.skips_for(items)
+    except Exception as exc:  # noqa: BLE001 - a beat with no ledger still answers
+        print(f"[tick] reply skip unavailable: {type(exc).__name__}", file=sys.stderr)
+        return list(items), []
+    if not skips:
+        return list(items), []
+    by_id = {s["stimulus_id"]: s for s in skips}
+    now = hand.now()
+    conn = stimuli.db()
+    with hand.transaction(conn):
+        for sid, skip in by_id.items():
+            if skip["reason"] == "cold-account":
+                conn.execute(
+                    "UPDATE stimuli SET status = 'done', updated_at = ? WHERE id = ? AND status = 'taken'",
+                    (now, sid),
+                )
+            else:
+                conn.execute(
+                    "UPDATE stimuli SET status = 'pending', tick = NULL, taken_at = NULL, updated_at = ?"
+                    " WHERE id = ? AND status = 'taken'",
+                    (now, sid),
+                )
+    kept = [s for s in items if s.get("id") not in by_id]
+    return kept, [{"id": s["id"], "who": s["who"], "reason": s["reason"]} for s in skips]
+
+
 def _beat(deadline: float) -> Json:
     browsed = browse()
     hn = browse_hn()
@@ -2674,6 +2717,11 @@ def _beat(deadline: float) -> Json:
     spent = allowance is not None and not allowance["left"]
     batch = stimuli.take(MAX_STIMULI, MAX_CHARS, leave=[*heartbeat, *([("moltbook", "comment")] if spent else [])])
     tick, items = batch["tick"], batch["stimuli"]
+    if not items:
+        return _idle("idle", raised, gathered, **more)
+    items, reply_skips = _drop_skipped_replies(items)
+    if reply_skips:
+        more["reply_skips"] = reply_skips
     if not items:
         return _idle("idle", raised, gathered, **more)
     kind = "quiet" if all((s["surface"], s["kind"]) in QUIET for s in items) else "beat"
