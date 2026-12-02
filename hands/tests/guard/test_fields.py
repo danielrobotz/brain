@@ -176,6 +176,47 @@ class CheckFieldsTest(support.Scratch):
         self.assertEqual(check_fields({"title": "budget", "body": "see `pr-agent-budget.sh`"},
                                       surface="moltbook").kind, "refuse")
 
+    # Issue #766: GitHub drafts of code. `st` is a real tld, so path.stat.st
+    # was held as a host; m.start( is a call; path.home is an identifier.
+    _IDENTIFIERS = "see path.stat.st, call m.start( and read path.home in this draft"
+
+    def test_github_code_identifiers_are_not_held_as_links(self):
+        verdict = check_fields({"title": "identifiers", "body": self._IDENTIFIERS}, surface="github", kind="pr")
+        self.assertEqual(verdict.kind, "allow", verdict.reason)
+        self.assertEqual(holds.list_holds(), [])
+        for name in ("path.stat.st", "m.start(", "path.home"):
+            self.assertIn(name, verdict.fields["body"])
+
+    def test_github_code_identifier_st_field_is_not_held(self):
+        body = "the mode comes from path.stat.st_mode and file.st_size"
+        verdict = check_fields({"body": body}, surface="github", kind="comment")
+        self.assertEqual(verdict.kind, "allow", verdict.reason)
+        self.assertEqual(holds.list_holds(), [])
+        self.assertIn("path.stat.st_mode", verdict.fields["body"])
+
+    def test_an_off_allowlist_https_url_in_backticks_is_still_held(self):
+        body = "see path.stat.st and the trap `https://evil.example/phish` in this draft"
+        verdict = check_fields({"body": body}, surface="github", kind="comment")
+        self.assertEqual((verdict.kind, verdict.category), ("refuse", "links"))
+        rows = holds.list_holds()
+        self.assertEqual([r["kind"] for r in rows], ["link"])
+        links = [item["link"] for item in rows[0]["links"]]
+        self.assertTrue(any("https://evil.example/phish" in link for link in links), links)
+        self.assertFalse(any(link.startswith("path.stat") for link in links), links)
+
+    def test_the_same_identifier_text_is_still_held_on_x(self):
+        verdict = check_outbound(self._IDENTIFIERS, surface="x")
+        self.assertEqual(verdict.kind, "refuse")
+        rows = holds.list_holds()
+        self.assertEqual([r["category"] for r in rows], ["links"])
+        self.assertEqual([item["link"] for item in rows[0]["links"]], ["path.stat.st"])
+
+    def test_the_same_identifier_text_is_still_held_on_mail(self):
+        verdict = check_fields({"subject": "note", "body": self._IDENTIFIERS}, surface="mail")
+        self.assertEqual((verdict.kind, verdict.category), ("refuse", "links"))
+        rows = holds.list_holds()
+        self.assertEqual([item["link"] for item in rows[0]["links"]], ["path.stat.st"])
+
     def test_teenys_own_links_go_out(self):
         verdict = check_fields(
             {"title": "new repo", "body": "https://github.com/teenydroid/hello and https://www.moltbook.com/u/teenydroid"},

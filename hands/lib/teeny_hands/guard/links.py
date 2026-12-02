@@ -294,15 +294,42 @@ def _inline_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
     return spans
 
 
+def _github_code_token(text: str, start: int, raw: str) -> bool:
+    """A bare dotted token GitHub should not read as a host.
+
+    Outside a code span, on the github surface only: a token immediately
+    followed by `(` or `[` is a call or an index (`m.start(`). A longer chain
+    whose last label is `st` is an identifier (`path.stat.st`); `st` is a real
+    tld, which is why the tld list cannot tell it from a host. The same `st`
+    with `_` after it is an `st_` field the pattern cut short (`st_mode`,
+    `st_size`). A label that starts with `_` never matches a host (the
+    pattern stops at `_`). A two-label bare domain (`evil.st`, `evil.com`)
+    stays a host, and so does `evil.com_drop`. Anything with a path still
+    counts: this only looks at a bare token."""
+    if re.search(r"[/:?#]", raw):
+        return False
+    nxt = text[start + len(raw):start + len(raw) + 1]
+    # An empty slice is at the end of the text. `"" in "([:"` is true, so this
+    # has to be a real character.
+    if nxt in {"(", "["}:
+        return True
+    labels = raw.split(".")
+    last = labels[-1].lower()
+    if nxt == "_" and last == "st":
+        return True
+    return len(labels) >= 3 and last == "st"
+
+
 def find_links(text: str, code_is_code: bool = False) -> list[FoundLink]:
     """Every link in the text, obfuscated ones included. A bare "name.tld" counts
     only when the tld is one people actually get links on, so "node.js" and
     "v1.2" are words; anything with a scheme, a www, or a path is a link.
 
-    `code_is_code` is for GitHub's markdown, where a code span or fenced block
-    is never linkified: a bare name inside one (`pr-agent-budget.sh`, a file
-    whose extension is a tld) is code, not a link. Anything with a scheme or a
-    www is a link wherever it sits, code or not."""
+    `code_is_code` is GitHub's reading. A code span or fenced block is never
+    linkified, so a bare name inside one (`pr-agent-budget.sh`) is code. Outside
+    one, a dotted token is code too when `_github_code_token` says so. Anything
+    with a scheme or a www is a link wherever it sits, code or not. Every other
+    surface leaves this false and is read as before."""
     found = []
     plain = deobfuscate(text)
     code = code_spans(plain) if code_is_code else []
@@ -313,6 +340,8 @@ def find_links(text: str, code_is_code: bool = False) -> list[FoundLink]:
         explicit = _has_scheme(raw) or raw[:4].lower() == "www."
         if not explicit:
             if any(start <= match.start() and match.start() + len(raw) <= end for start, end in code):
+                continue
+            if code_is_code and _github_code_token(plain, match.start(), raw):
                 continue
             host = re.split(r"[/:?#]", raw)[0]
             tld = host.rsplit(".", 1)[-1].lower()
@@ -396,7 +425,7 @@ def filter_links(text: str, allowlist: list[AllowlistEntry], code_is_code: bool 
     because a reply is almost never about its link: "check the repo:
     github.com/evil" is still a reply without the tail. The caller decides
     whether what is left is worth sending. `code_is_code` is find_links':
-    GitHub's markdown only."""
+    GitHub's markdown only, code spans and code identifiers alike."""
     removed: list[dict[str, str]] = []
     kept: list[str] = []
     cleaned = deobfuscate(text)

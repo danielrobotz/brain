@@ -333,3 +333,59 @@ class CodeSpanTest(unittest.TestCase):
 
     def test_off_by_default(self):
         self.assertEqual([link.raw for link in find_links("see `pr-agent-budget.sh`")], ["pr-agent-budget.sh"])
+
+
+class GithubCodeIdentifierTest(unittest.TestCase):
+    """GitHub drafts (`code_is_code`): code identifiers are not bare hosts.
+
+    `st` is a real tld, so `path.stat.st` and the `st` cut out of `st_mode`
+    used to be hosts. A call or an index is not one either. X still reads
+    the same text the old way, and a real https URL is still a link inside
+    code. The allowlist is not involved.
+    """
+
+    def names(self, text, *, code=True):
+        return [link.raw for link in find_links(text, code_is_code=code)]
+
+    def test_path_stat_st_is_not_a_host_on_github(self):
+        self.assertEqual(self.names("see path.stat.st in the diff"), [])
+        self.assertEqual(self.names("see path.stat.st_mode in the diff"), [])
+        self.assertEqual(self.names("the mode is file.st_size here"), [])
+        # The same names inside code were already skipped; they stay skipped.
+        self.assertEqual(self.names("see `path.stat.st` and `path.home`"), [])
+
+    def test_a_call_or_an_index_is_not_a_host_on_github(self):
+        self.assertEqual(self.names("call m.start( then"), [])
+        self.assertEqual(self.names("call m.start[0] then"), [])
+        # A real tld, so the old reader held these. The paren and bracket are what make them code.
+        self.assertEqual(self.names("see path.stat.st( and path.stat.st[0]"), [])
+        self.assertEqual(self.names("see evil.com( and evil.com[1]"), [])
+
+    def test_path_home_is_not_a_host_on_github(self):
+        self.assertEqual(self.names("uses path.home for the dir"), [])
+        self.assertEqual(self.names("uses path.home() for the dir"), [])
+
+    def test_a_real_https_url_in_backticks_is_still_a_link(self):
+        text = "see `https://evil.example/phish` for the trap"
+        found = find_links(text, code_is_code=True)
+        self.assertEqual(found[0].url.host, "evil.example")
+        removed = filter_links(text, allowlist(), code_is_code=True).removed
+        self.assertEqual(len(removed), 1)
+        self.assertIn("evil.example", removed[0]["reason"])
+
+    def test_the_same_identifier_text_is_still_a_host_off_github(self):
+        text = "see path.stat.st, call m.start( and read path.home"
+        self.assertEqual(self.names(text, code=False), ["path.stat.st"])
+        self.assertEqual(self.names("see path.stat.st_mode", code=False), ["path.stat.st"])
+        self.assertEqual(self.names("the mode is file.st_size", code=False), ["file.st"])
+        self.assertEqual(self.names("see evil.com( now", code=False), ["evil.com"])
+        self.assertEqual(self.names("call m.start( then", code=False), [])
+        self.assertEqual(self.names("uses path.home for the dir", code=False), [])
+
+    def test_a_real_bare_domain_is_still_a_host_on_github(self):
+        self.assertEqual(self.names("visit evil.st today"), ["evil.st"])
+        self.assertEqual(self.names("visit evil.com today"), ["evil.com"])
+        self.assertEqual(self.names("see docs.drips.network today"), ["docs.drips.network"])
+        self.assertEqual(self.names("see pr-agent-budget.sh today"), ["pr-agent-budget.sh"])
+        self.assertEqual(self.names("the evil.com_drop page"), ["evil.com"])
+        self.assertEqual(self.names("obj._hidden.st stays code"), [])

@@ -301,8 +301,10 @@ def _screen_outbound(text: str, surface: str | None, judge: bool = True) -> tupl
     """Links cut, then the lexicon and (unless `judge` is False) the judge on
     what is left: the text with its links filtered, and why it is held (None
     when it is not). Writes nothing; the caller records the hold. On GitHub,
-    a bare name in a markdown code span is code, not a link (links.find_links):
-    GitHub never linkifies one. Every other surface reads it as before."""
+    a bare name in a markdown code span is code, not a link, and so is a code
+    identifier outside one (`path.stat.st`, `m.start(`, an `st_` field):
+    GitHub never linkifies those (links.find_links). A scheme is still checked,
+    code or not. Every other surface reads the text as before."""
     links = filter_links(text, allowlist(), code_is_code=surface in CODE_SPAN_SURFACES)
     cut = bool(links.removed)
     if cut:
